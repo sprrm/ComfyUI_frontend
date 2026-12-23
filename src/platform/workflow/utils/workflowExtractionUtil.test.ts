@@ -4,6 +4,7 @@ import { fromPartial } from '@total-typescript/shoehorn'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock(import('@/platform/queue/services/jobOutputCache'), () => ({
+  getJobDetail: vi.fn(),
   getJobWorkflow: vi.fn(),
   getJobApiPrompt: vi.fn(),
 }))
@@ -23,8 +24,10 @@ vi.mock(import('@/platform/distribution/types'), () => ({
 
 import {
   getJobApiPrompt,
+  getJobDetail,
   getJobWorkflow,
 } from '@/platform/queue/services/jobOutputCache'
+import { api } from '@/scripts/api'
 import { blankGraph } from '@/scripts/defaultGraph'
 import { getWorkflowDataFromFile } from '@/scripts/metadata/parser'
 
@@ -52,6 +55,8 @@ function mockFetchOk(blob: Blob): void {
 describe('extractWorkflowFromAsset', () => {
   beforeEach(() => {
     Object.assign(flags, { lineagePanelEnabled: false })
+    Object.assign(distribution, { isCloud: false })
+    vi.mocked(getJobDetail).mockResolvedValue(fromPartial({ id: 'job-42' }))
   })
 
   it('routes output assets through the jobs API', async () => {
@@ -65,7 +70,7 @@ describe('extractWorkflowFromAsset', () => {
     expect(result).toEqual({ workflow: blankGraph, filename: 'image.json' })
   })
 
-  it('returns null workflow when the jobs API resolves nothing', async () => {
+  it('does not download the file when the job exists without a workflow', async () => {
     vi.mocked(getJobWorkflow).mockResolvedValue(undefined)
 
     const result = await extractWorkflowFromAsset(
@@ -89,6 +94,82 @@ describe('extractWorkflowFromAsset', () => {
     )
 
     expect(result).toEqual({ workflow: blankGraph, filename: 'image.json' })
+  })
+
+  it('leaves validation of the file workflow to the caller when the lineage panel is on', async () => {
+    Object.assign(flags, { lineagePanelEnabled: true })
+    vi.mocked(getJobWorkflow).mockResolvedValue(undefined)
+    mockFetchOk(new Blob(['ignored'], { type: 'image/png' }))
+    const unvalidated = { ...blankGraph, id: 'not-a-guid' }
+    vi.mocked(getWorkflowDataFromFile).mockResolvedValue({
+      workflow: JSON.stringify(unvalidated),
+    })
+
+    const result = await extractWorkflowFromAsset(
+      makeAsset({ user_metadata: jobMetadata }),
+    )
+
+    expect(result.workflow).toEqual(unvalidated)
+  })
+
+  it('does not download a Cloud file when its job cannot be read', async () => {
+    Object.assign(distribution, { isCloud: true })
+    vi.mocked(getJobWorkflow).mockResolvedValue(undefined)
+    vi.mocked(getJobDetail).mockResolvedValue(undefined)
+    vi.spyOn(api, 'fetchApi')
+
+    const result = await extractWorkflowFromAsset(
+      makeAsset({ user_metadata: jobMetadata, hash: 'stored.png' }),
+    )
+
+    expect(result.workflow).toBeNull()
+    expect(fetch).not.toHaveBeenCalled()
+    expect(api.fetchApi).not.toHaveBeenCalled()
+  })
+
+  describe('when the job details are unavailable', () => {
+    beforeEach(() => {
+      vi.mocked(getJobDetail).mockResolvedValue(undefined)
+      mockFetchOk(new Blob(['ignored'], { type: 'image/png' }))
+    })
+
+    it('reads the embedded workflow from the asset file URL', async () => {
+      vi.mocked(getWorkflowDataFromFile).mockResolvedValue({
+        workflow: JSON.stringify(blankGraph),
+      })
+
+      const result = await extractWorkflowFromAsset(
+        makeAsset({
+          user_metadata: jobMetadata,
+          preview_url: 'http://test/renamed-on-disk.png',
+        }),
+      )
+
+      expect(fetch).toHaveBeenCalledWith('http://test/renamed-on-disk.png')
+      expect(result).toEqual({ workflow: blankGraph, filename: 'image.json' })
+    })
+
+    it('rejects an embedded workflow that fails validation', async () => {
+      vi.mocked(getWorkflowDataFromFile).mockResolvedValue({
+        workflow: '{"version":1,"nodes":"not-a-list"}',
+      })
+
+      const result = await extractWorkflowFromAsset(
+        makeAsset({ user_metadata: jobMetadata }),
+      )
+
+      expect(result.workflow).toBeNull()
+    })
+
+    it('returns null workflow when the file embeds none', async () => {
+      vi.mocked(getWorkflowDataFromFile).mockResolvedValue({})
+
+      const result = await extractWorkflowFromAsset(
+        makeAsset({ user_metadata: jobMetadata }),
+      )
+
+      expect(result).toEqual({ workflow: null, filename: 'image.json' })
+    })
   })
 
   it('parses a string workflow from embedded file metadata', async () => {

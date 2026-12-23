@@ -4,14 +4,20 @@
  */
 
 import type { AssetItem } from '@comfyorg/assets-core/schema'
+import { validateComfyWorkflow } from '@comfyorg/graph-model/workflowSchema'
 import type { ComfyWorkflowJSON } from '@comfyorg/graph-model/workflowSchema'
 
 import { useFeatureFlags } from '@/composables/useFeatureFlags'
 import { getOutputAssetMetadata } from '@/platform/assets/types/outputAssetMetadata'
-import { getAssetUrl } from '@/platform/assets/utils/assetUrlUtil'
+import {
+  getAssetContentId,
+  getAssetFileUrl,
+  getAssetUrl,
+} from '@/platform/assets/utils/assetUrlUtil'
 import { isCloud } from '@/platform/distribution/types'
 import {
   getJobApiPrompt,
+  getJobDetail,
   getJobWorkflow,
 } from '@/platform/queue/services/jobOutputCache'
 import { api } from '@/scripts/api'
@@ -19,64 +25,59 @@ import { getWorkflowDataFromFile } from '@/scripts/metadata/parser'
 import { parseJsonWithNonFinite } from '@/utils/jsonUtil'
 
 function fetchAssetFile(asset: AssetItem): Promise<Response> {
-  return isCloud && asset.hash
-    ? api.fetchApi(`/assets/${asset.id}/content`)
-    : fetch(getAssetUrl(asset))
+  if (isCloud && asset.hash) {
+    return api.fetchApi(`/assets/${getAssetContentId(asset)}/content`)
+  }
+  return fetch(isCloud ? getAssetUrl(asset) : getAssetFileUrl(asset))
+}
+
+async function readEmbeddedWorkflow(
+  asset: AssetItem,
+): Promise<ComfyWorkflowJSON | null> {
+  try {
+    const response = await fetchAssetFile(asset)
+    if (!response.ok) return null
+
+    const blob = await response.blob()
+    const file = new File([blob], asset.name, { type: blob.type })
+    const workflow = (await getWorkflowDataFromFile(file))?.workflow
+    if (!workflow) return null
+
+    return typeof workflow === 'string'
+      ? parseJsonWithNonFinite<ComfyWorkflowJSON>(workflow)
+      : (workflow as ComfyWorkflowJSON)
+  } catch (error) {
+    console.error('Failed to extract workflow from asset:', error)
+    return null
+  }
 }
 
 /**
- * Extract workflow from AssetItem using jobs API
- * For output assets: uses jobs API (getJobWorkflow)
- * For input assets: extracts from file metadata
- *
- * @param asset The asset item to extract workflow from
- * @returns WorkflowSource with workflow and generated filename
- *
- * @example
- * const asset = { name: 'output.png', user_metadata: { jobId: '123' } }
- * const { workflow, filename } = await extractWorkflowFromAsset(asset)
+ * Extract an asset's workflow from its job, or from the file itself when there
+ * is no job to read.
  */
 export async function extractWorkflowFromAsset(asset: AssetItem): Promise<{
   workflow: ComfyWorkflowJSON | null
   filename: string
 }> {
-  const baseFilename = asset.name.replace(/\.[^/.]+$/, '.json')
+  const filename = asset.name.replace(/\.[^/.]+$/, '.json')
+  const jobId = getOutputAssetMetadata(asset.user_metadata)?.jobId
+  if (!jobId) return { workflow: await readEmbeddedWorkflow(asset), filename }
 
-  const metadata = getOutputAssetMetadata(asset.user_metadata)
-  if (metadata?.jobId) {
-    const workflow = await getJobWorkflow(metadata.jobId)
-    if (workflow || !useFeatureFlags().flags.lineagePanelEnabled)
-      return { workflow: workflow ?? null, filename: baseFilename }
+  const workflow = await getJobWorkflow(jobId)
+  if (workflow) return { workflow, filename }
+
+  if (useFeatureFlags().flags.lineagePanelEnabled) {
+    return { workflow: await readEmbeddedWorkflow(asset), filename }
+  }
+  if (isCloud || (await getJobDetail(jobId))) {
+    return { workflow: null, filename }
   }
 
-  try {
-    const response = await fetchAssetFile(asset)
-    if (!response.ok) {
-      return { workflow: null, filename: baseFilename }
-    }
-
-    const blob = await response.blob()
-    const file = new File([blob], asset.name, { type: blob.type })
-
-    const workflowData = await getWorkflowDataFromFile(file)
-    if (workflowData?.workflow) {
-      const workflow =
-        typeof workflowData.workflow === 'string'
-          ? parseJsonWithNonFinite<ComfyWorkflowJSON>(workflowData.workflow)
-          : (workflowData.workflow as ComfyWorkflowJSON)
-
-      return {
-        workflow,
-        filename: baseFilename,
-      }
-    }
-  } catch (error) {
-    console.error('Failed to extract workflow from asset:', error)
-  }
-
+  const embedded = await readEmbeddedWorkflow(asset)
   return {
-    workflow: null,
-    filename: baseFilename,
+    workflow: embedded && (await validateComfyWorkflow(embedded)),
+    filename,
   }
 }
 
